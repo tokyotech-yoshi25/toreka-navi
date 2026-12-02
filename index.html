@@ -317,4 +317,247 @@ save()
 
 render();
 </script>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<script>
+(()=>{
+const video=document.getElementById('video');
+const status=document.getElementById('status');
+const start=document.getElementById('start');
+const stop=document.getElementById('stop');
+
+let session=null;
+let audio=null;
+
+const canvas=document.createElement('canvas');
+const ctx=canvas.getContext('2d');
+
+function beep(){
+try{
+if(!audio)return;
+const osc=audio.createOscillator();
+const gain=audio.createGain();
+osc.connect(gain);
+gain.connect(audio.destination);
+osc.frequency.value=1000;
+gain.gain.value=0.08;
+osc.start();
+osc.stop(audio.currentTime+0.15);
+navigator.vibrate?.(80);
+}catch(e){}
+}
+
+function findCode(text){
+text=text.toUpperCase()
+.replace(/[－–—]/g,'-')
+.replace(/／/g,'/');
+
+const pokemon=text.match(
+/(?:\b(?:SV|SM|S|XY|BW|M)[0-9]{1,2}[A-Z]?\s+)?\b\d{2,3}\s*\/\s*\d{2,3}\b/
+);
+if(pokemon)return pokemon[0]
+.replace(/\s*\/\s*/g,'/')
+.trim();
+
+const conan=text.match(
+/\b[BP]\d{5,6}\b/
+);
+if(conan)return conan[0];
+
+const other=text.match(
+/\b[A-Z]{1,6}\d{0,3}(?:-[A-Z0-9]{1,8}){1,3}\b/
+);
+if(other&&/\d/.test(other[0]))return other[0];
+
+return '';
+}
+
+async function cleanup(s){
+if(!s)return;
+clearTimeout(s.timer);
+s.camera?.getTracks().forEach(t=>t.stop());
+if(s.worker){
+try{await s.worker.terminate()}catch(e){}
+}
+}
+
+stop.onclick=()=>{
+const old=session;
+session=null;
+video.srcObject=null;
+status.textContent='已停止掃描';
+cleanup(old);
+};
+
+start.onclick=async()=>{
+if(session)return;
+
+const s={
+camera:null,
+worker:null,
+timer:null,
+last:'',
+candidate:'',
+hits:0,
+blank:0
+};
+
+session=s;
+
+try{
+const AC=window.AudioContext||
+window.webkitAudioContext;
+if(AC){
+audio=audio||new AC();
+audio.resume().catch(()=>{});
+}
+
+status.textContent='正在開啟相機…';
+
+s.camera=await navigator.mediaDevices
+.getUserMedia({
+video:{
+facingMode:{ideal:'environment'},
+width:{ideal:1920},
+height:{ideal:1080}
+},
+audio:false
+});
+
+if(session!==s){
+await cleanup(s);
+return;
+}
+
+video.srcObject=s.camera;
+await video.play();
+
+status.textContent='正在載入文字辨識引擎…';
+
+if(!window.Tesseract){
+throw new Error('OCR 引擎下載失敗，請確認網路');
+}
+
+s.worker=await Tesseract.createWorker(
+'eng',1,{
+logger:m=>{
+if(session===s&&
+m.status!=='recognizing text'){
+status.textContent=
+'正在準備 OCR：'+
+Math.round((m.progress||0)*100)+'%';
+}
+}
+});
+
+if(session!==s){
+await cleanup(s);
+return;
+}
+
+await s.worker.setParameters({
+tessedit_pageseg_mode:'11'
+});
+
+status.textContent='掃描中，請將卡片放入畫面';
+
+async function scan(){
+if(session!==s)return;
+
+try{
+if(video.videoWidth&&video.videoHeight){
+
+const scale=Math.min(
+1,1280/video.videoWidth
+);
+
+canvas.width=Math.round(
+video.videoWidth*scale
+);
+canvas.height=Math.round(
+video.videoHeight*scale
+);
+
+ctx.drawImage(
+video,0,0,
+canvas.width,canvas.height
+);
+
+const result=await s.worker.recognize(canvas);
+
+if(session!==s)return;
+
+const code=findCode(result.data.text);
+
+if(!code){
+s.blank++;
+s.hits=0;
+s.candidate='';
+
+if(s.blank>=3)s.last='';
+
+status.textContent='掃描中，請對準卡片編號';
+}else{
+s.blank=0;
+
+if(code===s.candidate)s.hits++;
+else{
+s.candidate=code;
+s.hits=1;
+}
+
+if(s.hits>=2&&code!==s.last){
+
+add(code,document
+.getElementById('kind').value);
+
+s.last=code;
+
+status.textContent=
+'✓ 已登錄 '+code+
+'（版本待確認），請換下一張';
+
+beep();
+
+}else if(code===s.last){
+
+status.textContent=
+'✓ '+code+
+' 已登錄，請換卡';
+
+}else{
+
+status.textContent=
+'正在確認卡號：'+code;
+
+}
+}
+}
+}catch(e){
+if(session===s){
+status.textContent='辨識錯誤：'+e.message;
+}
+}
+
+if(session===s){
+s.timer=setTimeout(scan,500);
+}
+}
+
+scan();
+
+}catch(e){
+if(session===s){
+session=null;
+video.srcObject=null;
+status.textContent='啟動失敗：'+e.message;
+}
+await cleanup(s);
+}
+};
+
+})();
+</script>
+
+
 </html>
