@@ -1,4 +1,3 @@
-
 <!doctype html>
 <html lang="zh-Hant">
 <meta charset="utf-8">
@@ -16,7 +15,11 @@ button{background:#176b61;color:white;cursor:pointer}
 button.secondary{background:white;color:#176b61}
 input,textarea{width:100%;margin:5px 0}
 small{color:#526565}
-video{width:100%;max-height:340px;background:#142323;border-radius:12px}
+#preview{position:relative;width:100%;margin:0 0 10px;background:#142323;border-radius:12px;overflow:hidden}
+video{display:block;width:100%;height:auto}
+#frame{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);height:auto;width:60%;aspect-ratio:63/88;border:2px solid #d7ff72;border-radius:8px;box-shadow:0 0 0 100vmax #0006;pointer-events:none}
+#camera-info:empty{display:none}
+#ocr-raw{overflow-wrap:anywhere}
 table{width:100%;border-collapse:collapse;font-size:14px}
 td,th{text-align:left;padding:8px 3px;border-bottom:1px solid #e1e8e8}
 pre{white-space:pre-wrap;font:inherit}
@@ -28,12 +31,25 @@ pre{white-space:pre-wrap;font:inherit}
 
 <section>
 <h2>01 掃描與待售清單</h2>
+<div id="preview" hidden>
 <video id="video" playsinline muted></video>
+<div id="frame" aria-hidden="true"></div>
+</div>
 <div class="row">
 <button id="start">開啟相機</button>
 <button class="secondary" id="stop">停止</button>
+<button id="scan" disabled>辨識框內</button>
 </div>
-<p id="status"><small>相機需 HTTPS 或 localhost；支援 TextDetector 的瀏覽器才可自動讀取卡號。其餘可使用批次貼上。</small></p>
+<label id="camera-label" hidden>可用鏡頭 <select id="camera"></select></label>
+<p id="camera-info"></p>
+<label>改用相片辨識 <input type="file" id="photo" accept="image/*"></label>
+<small>近拍模糊時可稍微拉遠、換鏡頭，或用 iPhone 相機拍清楚後選相片。首次辨識需連網下載日英 OCR。</small>
+<p id="status" role="status">開啟相機或選一張卡片相片。</p>
+<div id="candidates" class="row"></div>
+<details id="ocr-details" hidden>
+<summary>查看 OCR 原始文字（含可能的日文卡名）</summary>
+<pre id="ocr-raw"></pre>
+</details>
 <select id="kind">
 <option>自動／待確認</option>
 <option>柯南</option>
@@ -148,74 +164,6 @@ url:r.slice(3).join(',')
 save()
 };
 
-let stream=null,timer=null,last='',candidate='',hits=0,blank=0;
-
-$('start').onclick=async()=>{
-if(stream)return;
-try{
-stream=await navigator.mediaDevices.getUserMedia({
-video:{facingMode:{ideal:'environment'}},
-audio:false
-});
-$('video').srcObject=stream;
-await $('video').play();
-
-if(!('TextDetector'in window)){
-$('status').textContent='相機已開啟，但瀏覽器不支援自動文字辨識。請使用批次貼上。';
-return
-}
-
-let detector=new TextDetector();
-$('status').textContent='辨識中：請對準卡號，換卡時短暫移開。辨識結果仍需確認版本。';
-
-async function scan(){
-if(!stream)return;
-try{
-let items=await detector.detect($('video'));
-let text=items.map(x=>x.rawValue).join(' ');
-let m=text.match(/\b(?:[A-Z]{1,5}[0-9]{1,3}[-–][A-Z0-9]{2,8}|[A-Z]{1,5}[-–][0-9]{2,5}|\d{2,3}\s*\/\s*\d{2,3})\b/i);
-if(!m){
-if(++blank>=3)last='';
-candidate='';
-hits=0
-}else{
-blank=0;
-let code=m[0].replace(/\s/g,'').toUpperCase();
-if(code===candidate)hits++;
-else{
-candidate=code;
-hits=1
-}
-if(hits>=2&&code!==last){
-add(code,$('kind').value);
-last=code;
-$('status').textContent='已讀取 '+code+'（版本待確認）';
-navigator.vibrate?.(100)
-}
-}
-}catch(e){
-$('status').textContent='辨識不可用：'+e.message;
-return
-}
-if(stream)timer=setTimeout(scan,700)
-}
-scan()
-}catch(e){
-$('status').textContent='無法開啟相機：'+e.message
-}
-};
-
-$('stop').onclick=()=>{
-clearTimeout(timer);
-stream?.getTracks().forEach(t=>t.stop());
-stream=null;
-$('video').srcObject=null;
-last='';
-candidate='';
-hits=0;
-blank=0
-};
-
 $('analyze').onclick=()=>{
 let out=$('result');
 out.replaceChildren();
@@ -318,246 +266,225 @@ save()
 render();
 </script>
 
-<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
 <script>
-(()=>{
-const video=document.getElementById('video');
-const status=document.getElementById('status');
-const start=document.getElementById('start');
-const stop=document.getElementById('stop');
+const video = $('video');
+const cameraSelect = $('camera');
+const status = $('status');
+const frame = $('frame');
+let cameraSession = null;
+let workerPromise;
+let recognizing = false;
 
-let session=null;
-let audio=null;
-
-const canvas=document.createElement('canvas');
-const ctx=canvas.getContext('2d');
-
-function beep(){
-try{
-if(!audio)return;
-const osc=audio.createOscillator();
-const gain=audio.createGain();
-osc.connect(gain);
-gain.connect(audio.destination);
-osc.frequency.value=1000;
-gain.gain.value=0.08;
-osc.start();
-osc.stop(audio.currentTime+0.15);
-navigator.vibrate?.(80);
-}catch(e){}
+function stopCamera() {
+  const old = cameraSession;
+  cameraSession = null;
+  old?.stream?.getTracks().forEach(track => track.stop());
+  video.srcObject = null;
+  $('preview').hidden = true;
+  $('scan').disabled = true;
+  $('camera-info').textContent = '';
 }
 
-function findCode(text){
-text=text.toUpperCase()
-.replace(/[－–—]/g,'-')
-.replace(/／/g,'/');
-
-const pokemon=text.match(
-/(?:\b(?:SV|SM|S|XY|BW|M)[0-9]{1,2}[A-Z]?\s+)?\b\d{2,3}\s*\/\s*\d{2,3}\b/
-);
-if(pokemon)return pokemon[0]
-.replace(/\s*\/\s*/g,'/')
-.trim();
-
-const conan=text.match(
-/\b[BP]\d{5,6}\b/
-);
-if(conan)return conan[0];
-
-const other=text.match(
-/\b[A-Z]{1,6}\d{0,3}(?:-[A-Z0-9]{1,8}){1,3}\b/
-);
-if(other&&/\d/.test(other[0]))return other[0];
-
-return '';
+function showCameraInfo(session) {
+  if (!session || cameraSession !== session || !video.videoWidth) return;
+  const frameWidth = Math.min(90, 90 * video.videoHeight / video.videoWidth * 63 / 88);
+  frame.style.width = `${frameWidth}%`;
+  $('camera-info').textContent =
+    `實際畫面 ${video.videoWidth} × ${video.videoHeight}｜${session.focus}`;
+  $('scan').disabled = recognizing || !video.videoWidth;
 }
 
-async function cleanup(s){
-if(!s)return;
-clearTimeout(s.timer);
-s.camera?.getTracks().forEach(t=>t.stop());
-if(s.worker){
-try{await s.worker.terminate()}catch(e){}
-}
+async function openCamera(deviceId = '') {
+  stopCamera();
+  const session = {focus: '瀏覽器未提供連續對焦控制'};
+  cameraSession = session;
+  status.textContent = '正在開啟相機…';
+  try {
+    const media = navigator.mediaDevices;
+    if (!media?.getUserMedia) throw new Error('請用 HTTPS 網頁開啟相機');
+    const stream = await media.getUserMedia({
+      audio: false,
+      video: {
+        ...(deviceId ? {deviceId: {exact: deviceId}} : {facingMode: {ideal: 'environment'}}),
+        width: {ideal: 1920}, height: {ideal: 1080}
+      }
+    });
+    if (cameraSession !== session) {
+      stream.getTracks().forEach(track => track.stop());
+      return;
+    }
+    session.stream = stream;
+    const track = stream.getVideoTracks()[0];
+    const settings = track.getSettings?.() || {};
+    video.srcObject = stream;
+    $('preview').hidden = false;
+    await video.play();
+    if (cameraSession !== session) return;
+
+    track.addEventListener('ended', () => {
+      if (cameraSession === session) $('stop').click();
+    });
+    showCameraInfo(session);
+    status.textContent = '把直立卡片放入框內，等文字清楚後按「辨識框內」。';
+
+    try {
+      const capabilities = track.getCapabilities?.();
+      if (capabilities?.focusMode?.includes('continuous')) {
+        await track.applyConstraints({advanced: [{focusMode: 'continuous'}]});
+        session.focus = track.getSettings?.().focusMode === 'continuous'
+          ? '連續對焦已啟用' : '已要求連續對焦，Safari 未回報是否啟用';
+      }
+    } catch {
+      session.focus = '連續對焦設定失敗';
+    }
+    showCameraInfo(session);
+
+    const devices = await media.enumerateDevices().catch(() => []);
+    if (cameraSession !== session) return;
+    const choices = devices.filter(device => device.kind === 'videoinput' && device.deviceId);
+    cameraSelect.replaceChildren(new Option('自動選擇後鏡頭', ''));
+    choices.forEach((device, index) => {
+      cameraSelect.add(new Option(device.label || `相機 ${index + 1}`, device.deviceId));
+    });
+    cameraSelect.value = choices.some(device => device.deviceId === settings.deviceId)
+      ? settings.deviceId : '';
+    $('camera-label').hidden = !choices.length;
+  } catch (error) {
+    if (cameraSession !== session) return;
+    stopCamera();
+    status.textContent = `相機開啟失敗（${error.name}）：${error.message}。可改用相片辨識。`;
+  }
 }
 
-stop.onclick=()=>{
-const old=session;
-session=null;
-video.srcObject=null;
-status.textContent='已停止掃描';
-cleanup(old);
+$('start').onclick = () => openCamera();
+$('stop').onclick = () => {
+  stopCamera();
+  status.textContent = recognizing ? '相機已停止，正在辨識已擷取的畫面…' : '相機已停止。';
+};
+cameraSelect.onchange = () => openCamera(cameraSelect.value);
+video.onresize = () => showCameraInfo(cameraSession);
+window.addEventListener('pagehide', stopCamera);
+
+function cardCandidates(raw) {
+  const text = raw.normalize('NFKC').toUpperCase().replace(/[‐‑‒–—−]/g, '-');
+  const pattern = /\b(?:(?:(?:SV|SM|XY|BW|S|M)\d{1,2}[A-Z]?[ \t]+)?\d{2,3}[ \t]*\/[ \t]*\d{2,3}|\d{2,3}[ \t]*\/[ \t]*(?:SV|SM|XY|BW|S|M)-P|[BP]\d{5,6}|[A-Z]{1,6}\d{0,4}(?:[ \t]*-[ \t]*[A-Z0-9]{1,10}){1,4})\b/g;
+  return [...new Set([...text.matchAll(pattern)]
+    .map(match => match[0].replace(/[ \t]*([/-])[ \t]*/g, '$1').replace(/[ \t]+/g, ' '))
+    .filter(code => /\d/.test(code)))].slice(0, 12);
+}
+
+function showRecognition(raw) {
+  $('ocr-details').hidden = false;
+  $('ocr-raw').textContent = raw.trim() || '（沒有讀到文字）';
+  const candidates = cardCandidates(raw);
+  $('candidates').replaceChildren();
+  for (const code of candidates) {
+    const button = el('button', `帶入 ${code}`);
+    button.className = 'secondary';
+    button.onclick = () => {
+      const field = $('codes');
+      const lines = field.value.split('\n').map(line => line.trim());
+      if (!lines.includes(code)) field.value = [field.value.trim(), code].filter(Boolean).join('\n');
+      field.focus();
+    };
+    $('candidates').append(button);
+  }
+  status.textContent = candidates.length
+    ? '請核對卡號和版本，再帶入待售欄位並按「加入清單」。'
+    : '沒有找到卡號候選。可查看原始文字、改用較清楚的照片，或手動輸入。';
+}
+
+async function recognizeWithTimeout(canvas) {
+  let timeout;
+  let initializationFailed;
+  const failed = new Promise((_, reject) => { initializationFailed = reject; });
+  if (!workerPromise) {
+    const engine = Tesseract.createWorker(['jpn', 'eng'], 1, {
+      errorHandler: initializationFailed,
+      logger: message => {
+        if (!recognizing || workerPromise !== engine) return;
+        const stage = message.status === 'recognizing text' ? '正在辨識' : '正在準備日英 OCR';
+        status.textContent = `${stage}… ${Math.round((message.progress || 0) * 100)}%`;
+      }
+    });
+    workerPromise = engine;
+  }
+  const pending = workerPromise;
+  try {
+    const job = pending.then(worker => worker.recognize(canvas, {tessedit_pageseg_mode: '11'}));
+    const deadline = new Promise((_, reject) => {
+      timeout = setTimeout(() => reject(new Error('辨識逾時，請確認網路後重試')), 90000);
+    });
+    return await Promise.race([job, failed, deadline]);
+  } catch (error) {
+    workerPromise = null;
+    pending.then(worker => worker.terminate()).catch(() => {});
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function recognize(canvas) {
+  if (recognizing) return;
+  recognizing = true;
+  $('scan').disabled = true;
+  $('photo').disabled = true;
+  $('candidates').replaceChildren();
+  $('ocr-details').hidden = true;
+  status.textContent = `正在辨識 ${canvas.width} × ${canvas.height} 的影像…`;
+  try {
+    if (!window.Tesseract) throw new Error('OCR 引擎未載入，請確認網路並重新整理');
+    const {data: result} = await recognizeWithTimeout(canvas);
+    showRecognition(result.text);
+  } catch (error) {
+    status.textContent = `OCR 失敗（${error.name || '錯誤'}）：${error.message || error}。`;
+  } finally {
+    recognizing = false;
+    $('scan').disabled = !cameraSession?.stream || !video.videoWidth;
+    $('photo').disabled = false;
+  }
+}
+
+function recognizeRegion(source, x, y, width, height) {
+  const canvas = document.createElement('canvas');
+  const scale = Math.min(1, 2400 / Math.max(width, height));
+  canvas.width = Math.max(1, Math.round(width * scale));
+  canvas.height = Math.max(1, Math.round(height * scale));
+  canvas.getContext('2d').drawImage(source, x, y, width, height, 0, 0, canvas.width, canvas.height);
+  return recognize(canvas);
+}
+
+$('scan').onclick = () => {
+  if (!cameraSession?.stream || video.readyState < 2 || recognizing) return;
+  const bounds = video.getBoundingClientRect();
+  const crop = frame.getBoundingClientRect();
+  const sx = video.videoWidth / bounds.width;
+  const sy = video.videoHeight / bounds.height;
+  return recognizeRegion(video, (crop.left - bounds.left) * sx, (crop.top - bounds.top) * sy,
+    crop.width * sx, crop.height * sy);
 };
 
-start.onclick=async()=>{
-if(session)return;
-
-const s={
-camera:null,
-worker:null,
-timer:null,
-last:'',
-candidate:'',
-hits:0,
-blank:0
+$('photo').onchange = async event => {
+  const file = event.target.files[0];
+  event.target.value = '';
+  if (!file || recognizing) return;
+  stopCamera();
+  $('photo').disabled = true;
+  status.textContent = '正在讀取相片…';
+  const url = URL.createObjectURL(file);
+  try {
+    const photo = new Image();
+    photo.src = url;
+    await photo.decode();
+    await recognizeRegion(photo, 0, 0, photo.naturalWidth, photo.naturalHeight);
+  } catch (error) {
+    status.textContent = `無法讀取相片：${error.message || error}。請試 JPEG 或 PNG。`;
+  } finally {
+    URL.revokeObjectURL(url);
+    $('photo').disabled = false;
+  }
 };
-
-session=s;
-
-try{
-const AC=window.AudioContext||
-window.webkitAudioContext;
-if(AC){
-audio=audio||new AC();
-audio.resume().catch(()=>{});
-}
-
-status.textContent='正在開啟相機…';
-
-s.camera=await navigator.mediaDevices
-.getUserMedia({
-video:{
-facingMode:{ideal:'environment'},
-width:{ideal:1920},
-height:{ideal:1080}
-},
-audio:false
-});
-
-if(session!==s){
-await cleanup(s);
-return;
-}
-
-video.srcObject=s.camera;
-await video.play();
-
-status.textContent='正在載入文字辨識引擎…';
-
-if(!window.Tesseract){
-throw new Error('OCR 引擎下載失敗，請確認網路');
-}
-
-s.worker=await Tesseract.createWorker(
-'eng',1,{
-logger:m=>{
-if(session===s&&
-m.status!=='recognizing text'){
-status.textContent=
-'正在準備 OCR：'+
-Math.round((m.progress||0)*100)+'%';
-}
-}
-});
-
-if(session!==s){
-await cleanup(s);
-return;
-}
-
-await s.worker.setParameters({
-tessedit_pageseg_mode:'11'
-});
-
-status.textContent='掃描中，請將卡片放入畫面';
-
-async function scan(){
-if(session!==s)return;
-
-try{
-if(video.videoWidth&&video.videoHeight){
-
-const scale=Math.min(
-1,1280/video.videoWidth
-);
-
-canvas.width=Math.round(
-video.videoWidth*scale
-);
-canvas.height=Math.round(
-video.videoHeight*scale
-);
-
-ctx.drawImage(
-video,0,0,
-canvas.width,canvas.height
-);
-
-const result=await s.worker.recognize(canvas);
-
-if(session!==s)return;
-
-const code=findCode(result.data.text);
-
-if(!code){
-s.blank++;
-s.hits=0;
-s.candidate='';
-
-if(s.blank>=3)s.last='';
-
-status.textContent='掃描中，請對準卡片編號';
-}else{
-s.blank=0;
-
-if(code===s.candidate)s.hits++;
-else{
-s.candidate=code;
-s.hits=1;
-}
-
-if(s.hits>=2&&code!==s.last){
-
-add(code,document
-.getElementById('kind').value);
-
-s.last=code;
-
-status.textContent=
-'✓ 已登錄 '+code+
-'（版本待確認），請換下一張';
-
-beep();
-
-}else if(code===s.last){
-
-status.textContent=
-'✓ '+code+
-' 已登錄，請換卡';
-
-}else{
-
-status.textContent=
-'正在確認卡號：'+code;
-
-}
-}
-}
-}catch(e){
-if(session===s){
-status.textContent='辨識錯誤：'+e.message;
-}
-}
-
-if(session===s){
-s.timer=setTimeout(scan,500);
-}
-}
-
-scan();
-
-}catch(e){
-if(session===s){
-session=null;
-video.srcObject=null;
-status.textContent='啟動失敗：'+e.message;
-}
-await cleanup(s);
-}
-};
-
-})();
 </script>
-
-
 </html>
