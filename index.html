@@ -1,0 +1,320 @@
+
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>トレカ売却ナビ</title>
+<style>
+*{box-sizing:border-box}
+body{font:16px system-ui,sans-serif;background:#f5f7f8;color:#182c30;margin:0}
+main{max-width:650px;margin:auto;padding:20px}
+h1{font-size:26px}
+h2{font-size:19px}
+section{background:white;border:1px solid #dce4e4;border-radius:16px;padding:16px;margin:14px 0}
+button,input,select,textarea{font:inherit;border:1px solid #bacbcb;border-radius:9px;padding:10px;max-width:100%}
+button{background:#176b61;color:white;cursor:pointer}
+button.secondary{background:white;color:#176b61}
+input,textarea{width:100%;margin:5px 0}
+small{color:#526565}
+video{width:100%;max-height:340px;background:#142323;border-radius:12px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td,th{text-align:left;padding:8px 3px;border-bottom:1px solid #e1e8e8}
+pre{white-space:pre-wrap;font:inherit}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+</style>
+<main>
+<small>店頭買取限定 · 東京優先</small>
+<h1>トレカ売却ナビ</h1>
+
+<section>
+<h2>01 掃描與待售清單</h2>
+<video id="video" playsinline muted></video>
+<div class="row">
+<button id="start">開啟相機</button>
+<button class="secondary" id="stop">停止</button>
+</div>
+<p id="status"><small>相機需 HTTPS 或 localhost；支援 TextDetector 的瀏覽器才可自動讀取卡號。其餘可使用批次貼上。</small></p>
+<select id="kind">
+<option>自動／待確認</option>
+<option>柯南</option>
+<option>排球少年</option>
+<option>寶可夢</option>
+</select>
+<textarea id="codes" placeholder="批次貼上卡號／版本，每行一張；重複行會累計數量"></textarea>
+<button id="add">加入清單</button>
+<p id="count"></p>
+<div id="cards"></div>
+</section>
+
+<section>
+<h2>02 店頭報價</h2>
+<small>尚未串接店家資料。請只填已確認的實體分店報價；空白代表未知，不代表零元。每行格式：卡片識別碼,分店,日圓,來源網址（選填）。同一識別碼須與待售清單一致。</small>
+<textarea id="quotes" rows="5" placeholder="卡號,分店名稱,買取價格,來源網址"></textarea>
+<button id="saveq">保存報價</button>
+<p id="qstatus"></p>
+</section>
+
+<section>
+<h2>03 販售分析</h2>
+<label>額外每間店的交通成本（¥）
+<input id="cost" type="number" min="0" value="0">
+</label>
+<label>多跑一間店的最低額外淨收益（¥）
+<input id="threshold" type="number" min="0" value="1000">
+</label>
+<button id="analyze">計算最佳販售組合</button>
+<div id="result"></div>
+</section>
+
+<section>
+<h2>資料管理</h2>
+<button class="secondary" id="export">匯出備份 JSON</button>
+<button class="secondary" id="clear">清空待售資料</button>
+<p><small>資料儲存在此瀏覽器。未確認版本、品相、收購上限及報價有效性需自行核對。</small></p>
+</section>
+</main>
+
+<script>
+const $=id=>document.getElementById(id);
+let data={cards:[],quotes:[]};
+
+try{
+data=JSON.parse(localStorage.getItem('toreka-v1'))||data
+}catch{}
+
+function save(){
+try{
+localStorage.setItem('toreka-v1',JSON.stringify(data))
+}catch{
+$('status').textContent='此瀏覽器無法保存資料，請匯出備份。'
+}
+render()
+}
+
+function el(tag,text){
+let x=document.createElement(tag);
+x.textContent=text;
+return x
+}
+
+function add(code,kind){
+code=code.trim();
+if(!code)return;
+let c=data.cards.find(x=>x.code===code&&x.kind===kind);
+if(c)c.n++;
+else data.cards.push({code,kind,n:1,id:Date.now()+Math.random()});
+save()
+}
+
+function render(){
+$('count').textContent=`已登錄 ${data.cards.reduce((s,c)=>s+c.n,0)} 張`;
+let d=$('cards');
+d.replaceChildren();
+data.cards.forEach((c,i)=>{
+let r=el('div','');
+r.className='row';
+r.append(el('span',`${i+1}. ${c.code} · ${c.kind} × ${c.n}`));
+let b=el('button','−1');
+b.className='secondary';
+b.onclick=()=>{
+if(--c.n<=0)data.cards.splice(i,1);
+save()
+};
+r.append(b);
+d.append(r)
+});
+$('qstatus').textContent=`已保存 ${data.quotes.length} 筆報價`
+}
+
+$('add').onclick=()=>{
+$('codes').value.split('\n').forEach(c=>add(c,$('kind').value));
+$('codes').value=''
+};
+
+$('quotes').value=data.quotes.map(q=>[q.code,q.store,q.price,q.url||''].join(',')).join('\n');
+
+$('saveq').onclick=()=>{
+let rows=$('quotes').value.split('\n').filter(x=>x.trim()).map(x=>x.split(',').map(v=>v.trim()));
+if(rows.some(r=>!r[0]||!r[1]||!r[2]||!Number.isFinite(Number(r[2]))||Number(r[2])<0)){
+$('qstatus').textContent='格式錯誤，請檢查卡號、分店與價格';
+return
+}
+data.quotes=rows.map(r=>({
+code:r[0],
+store:r[1],
+price:Number(r[2]),
+url:r.slice(3).join(',')
+}));
+save()
+};
+
+let stream=null,timer=null,last='',candidate='',hits=0,blank=0;
+
+$('start').onclick=async()=>{
+if(stream)return;
+try{
+stream=await navigator.mediaDevices.getUserMedia({
+video:{facingMode:{ideal:'environment'}},
+audio:false
+});
+$('video').srcObject=stream;
+await $('video').play();
+
+if(!('TextDetector'in window)){
+$('status').textContent='相機已開啟，但瀏覽器不支援自動文字辨識。請使用批次貼上。';
+return
+}
+
+let detector=new TextDetector();
+$('status').textContent='辨識中：請對準卡號，換卡時短暫移開。辨識結果仍需確認版本。';
+
+async function scan(){
+if(!stream)return;
+try{
+let items=await detector.detect($('video'));
+let text=items.map(x=>x.rawValue).join(' ');
+let m=text.match(/\b(?:[A-Z]{1,5}[0-9]{1,3}[-–][A-Z0-9]{2,8}|[A-Z]{1,5}[-–][0-9]{2,5}|\d{2,3}\s*\/\s*\d{2,3})\b/i);
+if(!m){
+if(++blank>=3)last='';
+candidate='';
+hits=0
+}else{
+blank=0;
+let code=m[0].replace(/\s/g,'').toUpperCase();
+if(code===candidate)hits++;
+else{
+candidate=code;
+hits=1
+}
+if(hits>=2&&code!==last){
+add(code,$('kind').value);
+last=code;
+$('status').textContent='已讀取 '+code+'（版本待確認）';
+navigator.vibrate?.(100)
+}
+}
+}catch(e){
+$('status').textContent='辨識不可用：'+e.message;
+return
+}
+if(stream)timer=setTimeout(scan,700)
+}
+scan()
+}catch(e){
+$('status').textContent='無法開啟相機：'+e.message
+}
+};
+
+$('stop').onclick=()=>{
+clearTimeout(timer);
+stream?.getTracks().forEach(t=>t.stop());
+stream=null;
+$('video').srcObject=null;
+last='';
+candidate='';
+hits=0;
+blank=0
+};
+
+$('analyze').onclick=()=>{
+let out=$('result');
+out.replaceChildren();
+
+let stores=[...new Set(data.quotes.map(q=>q.store))],
+cost=Math.max(0,+$('cost').value||0),
+threshold=Math.max(0,+$('threshold').value||0);
+
+if(!stores.length||!data.cards.length){
+out.append(el('p','需要待售卡片與已確認店頭報價才能計算。'));
+return
+}
+
+function calc(ss){
+let gross=0,covered=0,groups={},unknown=[];
+
+data.cards.forEach((c,i)=>{
+let q=data.quotes.filter(q=>q.code===c.code&&ss.includes(q.store)).sort((a,b)=>b.price-a.price)[0];
+
+if(!q){
+unknown.push(`${i+1}. ${c.code} ×${c.n}`);
+return
+}
+
+gross+=q.price*c.n;
+covered+=c.n;
+(groups[q.store]??=[]).push(`${i+1}. ${c.code} ×${c.n}：¥${q.price*c.n}`)
+});
+
+let n=Object.keys(groups).length;
+
+return {
+gross,covered,groups,unknown,
+net:gross-Math.max(0,n-1)*cost,
+n
+}
+}
+
+let rank=(a,b)=>b.covered-a.covered||b.net-a.net||a.n-b.n;
+
+let one=stores.map(s=>calc([s])).sort(rank)[0],
+pairs=[];
+
+for(let i=0;i<stores.length;i++)
+for(let j=i+1;j<stores.length;j++)
+pairs.push(calc([stores[i],stores[j]]));
+
+let two=[one,...pairs.filter(p=>p.covered>one.covered||p.net-one.net>=threshold)].sort(rank)[0];
+
+let all=calc(stores);
+
+for(let [name,p] of [
+['單店方案',one],
+['最多兩店方案',two],
+['逐卡最高報價方案',all]
+]){
+let s=el('section','');
+
+s.append(
+el('h2',name),
+el('p',`已知報價合計 ¥${p.gross.toLocaleString()}｜扣除額外交通費 ¥${p.net.toLocaleString()}｜${p.n} 店｜${p.covered} 張有報價`)
+);
+
+for(let [store,items]of Object.entries(p.groups)){
+s.append(
+el('strong',store),
+el('pre',items.join('\n'))
+)
+}
+
+if(p.unknown.length)
+s.append(el('small','未有報價，不納入收益：'+p.unknown.join('、')));
+
+out.append(s)
+}
+
+out.append(el('small','優先比較有報價的張數，再比較淨收益；逐卡最高報價方案不保證淨收益最高。未報價卡不代表店家拒收。'))
+};
+
+$('export').onclick=()=>{
+let a=document.createElement('a');
+a.href=URL.createObjectURL(new Blob(
+[JSON.stringify(data,null,2)],
+{type:'application/json'}
+));
+a.download='toreka-backup.json';
+a.click();
+setTimeout(()=>URL.revokeObjectURL(a.href),1000)
+};
+
+$('clear').onclick=()=>{
+if(confirm('確定清空卡片與報價？')){
+data={cards:[],quotes:[]};
+$('quotes').value='';
+$('result').replaceChildren();
+save()
+}
+};
+
+render();
+</script>
+</html>
