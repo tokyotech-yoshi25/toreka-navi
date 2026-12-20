@@ -49,6 +49,29 @@ pre{white-space:pre-wrap;font:inherit;margin:6px 0}
 .photo-btn{display:inline-flex;align-items:center;gap:6px;border:1px solid #176b61;border-radius:10px;padding:9px 12px;color:#176b61;background:#fff;cursor:pointer}
 .photo-btn input{display:none}
 details summary{cursor:pointer;color:#176b61}
+.thumb{width:54px;height:75px;object-fit:cover;border-radius:5px;background:#eef3f3;flex:none;align-self:flex-start}
+.card-item{align-items:flex-start}
+.meta{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:2px}
+.quotes-line{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:6px}
+.chip{display:inline-flex;align-items:center;gap:2px;background:#eef7e0;border:1px solid #cfe3b0;border-radius:999px;padding:1px 4px 1px 9px;font-size:13px}
+.chip-x{background:none;border:0;color:#7a8a8a;padding:0 6px;font-size:15px}
+.panel{background:#f6f9f9;border-radius:10px;padding:8px;margin-top:6px}
+.panel input{margin:4px 0}
+.linkbtn{display:inline-block;border:1px solid #176b61;border-radius:9px;padding:5px 10px;color:#176b61;text-decoration:none;font-size:14px;background:#fff}
+button.warn{background:#fff3cd;color:#7a5a00;border-color:#e6c766}
+.warn-text{color:#9a6b00}
+.small-text{font-size:13px}
+.qty.col{flex-direction:column;gap:2px}
+#toast{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);background:#182c30;color:#fff;padding:10px 12px 10px 16px;border-radius:12px;display:flex;gap:10px;align-items:center;box-shadow:0 4px 18px #0004;z-index:9;max-width:92vw;font-size:14px}
+#toast[hidden]{display:none}
+.rec{border:2px solid #176b61}
+.rec .big{font-size:18px;font-weight:700;margin:4px 0 8px}
+.pick-list{background:#f6f9f9;border-radius:10px;padding:8px 10px;margin:8px 0}
+.pick-list ul{margin:4px 0 0;padding-left:18px;font-size:14px}
+table.cmp{margin-top:10px}
+table.cmp th,table.cmp td{text-align:left;padding:6px 4px;border-bottom:1px solid #e1e8e8}
+table.cmp tr.hl td{background:#eef7e0;font-weight:600}
+.panel .row input.grow{flex:1 1 100%}
 .notice{background:#fff8e1;border:1px solid #f0dc9a;border-radius:10px;padding:8px 10px;font-size:14px}
 </style>
 </head>
@@ -90,27 +113,19 @@ details summary{cursor:pointer;color:#176b61}
 </section>
 
 <section>
-<h2>找不到？用卡號或卡名搜尋</h2>
+<h2>認不出來？用卡號或卡名搜尋</h2>
 <input id="search" type="search" placeholder="例：HV-P01-009、B01001、069/108、SV3 069、月島、灰原哀" autocomplete="off">
 <div id="search-results" class="cands"></div>
 </section>
 
 <section>
-<h2>掃描結果（待確認）</h2>
-<p class="muted" style="margin:0 0 6px;font-size:14px">版本（普通／パラレル等）請看實卡核對後再選。確認後才會進入待售清單。</p>
-<div id="staging"></div>
-<div class="row" style="margin-top:8px">
-  <button id="commit" disabled>全部加入待售清單</button>
-  <button class="secondary" id="discard" disabled>清空</button>
-</div>
-</section>
-
-<section>
-<h2>待售清單</h2>
+<h2>02 待售清單・查價</h2>
 <p id="count"></p>
+<p class="muted" style="margin:0 0 6px;font-size:14px">每張卡按「查價・填報價」：一鍵打開店家買取頁，查到的店頭價直接填在卡片下面。</p>
 <div id="cards"></div>
+<datalist id="store-list"></datalist>
 <details style="margin-top:8px">
-  <summary>手動批次輸入</summary>
+  <summary>手動批次輸入卡號</summary>
   <select id="kind">
     <option>自動／待確認</option>
     <option>柯南</option>
@@ -123,15 +138,17 @@ details summary{cursor:pointer;color:#176b61}
 </section>
 
 <section>
-<h2>02 店頭報價</h2>
-<small>尚未串接店家資料。請只填已確認的實體分店報價；空白代表未知，不代表零元。每行格式：卡片識別碼,分店,日圓,來源網址（選填）。卡片識別碼要和待售清單上的灰色代碼一致。</small>
-<textarea id="quotes" rows="5" placeholder="卡片識別碼,分店名稱,買取價格,來源網址"></textarea>
+<details>
+<summary>進階：一次貼上多筆報價</summary>
+<small>每行：卡片識別碼,分店,日圓,來源網址（選填）。識別碼就是清單上卡片的代碼＋版本，例如「HV-P01-009 N」。空白代表未知，不代表零元。</small>
+<textarea id="quotes" rows="5" placeholder="HV-P01-009 N,カードラッシュ秋葉原,300"></textarea>
 <button id="saveq">保存報價</button>
 <p id="qstatus"></p>
+</details>
 </section>
 
 <section>
-<h2>03 販售分析</h2>
+<h2>03 去哪裡賣最划算</h2>
 <label>額外每間店的交通成本（¥）
 <input id="cost" type="number" min="0" value="0">
 </label>
@@ -151,11 +168,12 @@ details summary{cursor:pointer;color:#176b61}
 <p><small>資料儲存在此瀏覽器。未確認版本、品相、收購上限及報價有效性需自行核對。卡片資料：排球少年與柯南取自タカラトミー官方卡表（2026-12-02），寶可夢即時查詢 TCGdex。</small></p>
 </section>
 </main>
+<div id="toast" role="status" hidden></div>
 
 <script src="data/haikyu.js?v=1"></script>
 <script src="data/conan.js?v=1"></script>
 <script src="data/haikyu-hash.js?v=1"></script>
 <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
-<script src="app.js?v=2"></script>
+<script src="app.js?v=4"></script>
 </body>
 </html>

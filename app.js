@@ -10,6 +10,14 @@ try {
   if (saved) data = Object.assign(data, saved);
 } catch {}
 data.staging ||= [];
+// 舊版「掃描結果（待確認）」裡的卡併進待售清單
+if (data.staging.length) {
+  for (const st of data.staging) {
+    const code = st.kind === 'pokemon' ? st.code : `${st.code} ${st.variants?.[st.vi]?.label || ''}`.trim();
+    data.cards.unshift({id: st.uid || Date.now() + Math.random(), kind: KIND[st.kind] || st.kind, kindId: st.kind, base: st.code, code, name: st.name, set: st.set, variants: st.variants, vi: st.vi, n: st.n, unsure: (st.variants?.length || 0) > 1});
+  }
+  data.staging = [];
+}
 
 function save() {
   try {
@@ -115,7 +123,7 @@ async function pokemonCard(setId, localId) {
   const r = await fetch(`${TCGDEX}/sets/${encodeURIComponent(setId)}/${encodeURIComponent(localId)}`);
   if (!r.ok) return null;
   const c = await r.json();
-  const rarity = PK_RARITY[c.rarity] || c.rarity || '';
+  const rarity = PK_RARITY[c.rarity] || (c.rarity && c.rarity !== 'None' ? c.rarity : '');
   return {
     kind: 'pokemon', code: `${c.set.id} ${c.localId}/${c.set.cardCount?.official || '?'}`,
     name: c.name, set: `${c.set.id} ${c.set.name}`,
@@ -479,7 +487,7 @@ function candidateEl(cand, onPick) {
   const row = el('div', null, 'row');
   row.style.marginTop = '6px';
   cand.variants.forEach((v, i) => {
-    const b = el('button', `＋ ${v.label}`, 'small' + (i === pick ? '' : ' secondary'));
+    const b = el('button', `＋ ${v.label && v.label !== '—' ? v.label : '加入'}`, 'small' + (i === pick ? '' : ' secondary'));
     b.onclick = () => onPick(cand, i);
     if (v.img && cand.variants.length > 1) {
       b.onmouseenter = b.onfocus = () => { const im = box.querySelector('img'); if (im) im.src = v.img; };
@@ -491,19 +499,54 @@ function candidateEl(cand, onPick) {
   return box;
 }
 
-function stage(cand, vi = 0, n = 1) {
-  const same = data.staging.find(s => s.kind === cand.kind && s.code === cand.code && s.vi === vi);
-  if (same) same.n += n;
-  else data.staging.push({uid: Date.now() + Math.random(), kind: cand.kind, code: cand.code, name: cand.name, set: cand.set, variants: cand.variants, vi, n});
+// 掃描／搜尋到的卡片直接加入待售清單（之後可改版本、數量）
+function keyOf(kind, base, variants, vi) {
+  const v = variants?.[vi];
+  return kind === 'pokemon' ? base : `${base} ${v?.label || ''}`.trim();
+}
+
+let lastAdded = null;
+function addScanned(cand, vi = 0) {
+  const kind = KIND[cand.kind];
+  const code = keyOf(cand.kind, cand.code, cand.variants, vi);
+  let c = data.cards.find(x => x.code === code && x.kind === kind);
+  if (c) c.n++;
+  else {
+    c = {id: Date.now() + Math.random(), kind, kindId: cand.kind, base: cand.code, code, name: cand.name,
+      set: cand.set, variants: cand.variants, vi, n: 1,
+      unsure: cand.variants.length > 1 && !cand.via};
+    data.cards.unshift(c);
+  }
+  lastAdded = c.id;
   save();
+  toast(`已加入：${cand.name} ${cand.variants[vi]?.label || ''}`, () => {
+    const x = data.cards.find(y => y.id === lastAdded);
+    if (x && --x.n <= 0) data.cards.splice(data.cards.indexOf(x), 1);
+    save();
+  });
+  return c;
+}
+
+let toastTimer = null;
+function toast(text, undo) {
+  const t = $('toast');
+  t.replaceChildren(el('span', text));
+  if (undo) {
+    const b = el('button', '復原', 'small secondary');
+    b.onclick = () => { undo(); t.hidden = true; };
+    t.append(b);
+  }
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 5000);
 }
 
 function showCandidates(cands, target = $('candidates')) {
   target.replaceChildren();
   for (const c of cands) target.append(candidateEl(c, (cand, i) => {
-    stage(cand, i);
+    addScanned(cand, i);
     flash();
-    setStatus(`已放進「掃描結果」：${cand.name} ${cand.variants[i].label}。繼續下一張。`);
+    setStatus('已加入待售清單。繼續下一張。');
     if (target === $('candidates')) target.replaceChildren();
   }));
 }
@@ -575,10 +618,10 @@ function handleResult(cands, {auto = false} = {}) {
     if (key === lastAuto.code && Date.now() - lastAuto.t < 4000) { lastAuto.t = Date.now(); return; }
     lastAuto = {code: key, t: Date.now()};
     if (cands.length === 1) {
-      stage(cands[0], cands[0].pick || 0);
+      addScanned(cands[0], cands[0].pick || 0);
       beep(true); flash();
       const c = cands[0];
-      setStatus(`✓ ${c.name}（${c.code}）已放進掃描結果${c.variants.length > 1 ? '，版本請到下面確認' : ''}。換下一張。`);
+      setStatus(`✓ ${c.name}（${c.code}）已加入${c.variants.length > 1 && !c.via ? '，版本請在清單裡確認' : ''}。換下一張。`);
       $('candidates').replaceChildren();
       return;
     }
@@ -848,53 +891,149 @@ async function runSearch() {
   }
 }
 
-// ───────────────────────── 掃描結果（待確認） ─────────────────────────
-function cardKey(s) {
-  const v = s.variants[s.vi] || {};
-  return s.kind === 'pokemon' ? s.code : `${s.code} ${v.label || ''}`.trim();
-}
-
-function renderStaging() {
-  const box = $('staging');
-  box.replaceChildren();
-  if (!data.staging.length) box.append(el('p', '還沒有掃描結果。', 'muted'));
-  data.staging.forEach((s, i) => {
-    const row = el('div', null, 'item');
-    const body = el('div', null, 'body');
-    body.append(el('div', s.name, 'name'));
-    const meta = el('div');
-    meta.append(el('span', KIND[s.kind], 'tag'), el('span', s.code, 'code'));
-    body.append(meta);
-    row.append(body);
-    if (s.variants.length > 1) {
-      const sel = el('select');
-      s.variants.forEach((v, j) => sel.add(new Option(v.label, j)));
-      sel.value = s.vi;
-      sel.onchange = () => { s.vi = +sel.value; save(); };
-      row.append(sel);
-    } else row.append(el('span', s.variants[0]?.label || '', 'tag'));
-    const q = el('div', null, 'qty');
-    const minus = el('button', '−', 'secondary small');
-    minus.onclick = () => { if (--s.n <= 0) data.staging.splice(i, 1); save(); };
-    const plus = el('button', '+', 'secondary small');
-    plus.onclick = () => { s.n++; save(); };
-    q.append(minus, el('span', s.n), plus);
-    row.append(q);
-    box.append(row);
-  });
-  $('commit').disabled = $('discard').disabled = !data.staging.length;
-}
-
-$('commit').onclick = () => {
-  for (const s of data.staging) addCard({code: cardKey(s), kind: KIND[s.kind], name: s.name, n: s.n}, false);
-  const n = data.staging.reduce((a, s) => a + s.n, 0);
-  data.staging = [];
-  save();
-  setStatus(`已加入待售清單 ${n} 張。`);
-};
-$('discard').onclick = () => { if (confirm('清空掃描結果？')) { data.staging = []; save(); } };
-
 // ───────────────────────── 待售清單 ─────────────────────────
+// 舊資料（只有卡號字串）也照常顯示；新資料多了圖片、版本選單與報價
+function cardImg(c) {
+  return c.variants?.[c.vi]?.img || c.variants?.find(v => v.img)?.img || '';
+}
+
+function bestQuote(c) {
+  return data.quotes.filter(q => q.code === c.code).sort((a, b) => b.price - a.price)[0];
+}
+
+function setVersion(c, vi) {
+  const oldCode = c.code;
+  c.vi = vi;
+  c.code = keyOf(c.kindId, c.base, c.variants, vi);
+  c.unsure = false;
+  const dup = data.cards.find(x => x !== c && x.code === c.code && x.kind === c.kind);
+  if (dup) { dup.n += c.n; data.cards.splice(data.cards.indexOf(c), 1); }
+  // 這張卡已填的報價屬於舊版本，換版本時一起清掉，避免拿錯價格
+  if (!data.cards.some(x => x.code === oldCode)) data.quotes = data.quotes.filter(q => q.code !== oldCode);
+  save();
+}
+
+function shopLinks(c) {
+  const q = `${c.name || ''} ${c.base || c.code}`.trim();
+  return [
+    ['駿河屋 買取', `https://www.suruga-ya.jp/kaitori/search_buy?search_word=${encodeURIComponent(q)}`],
+    ['Google', `https://www.google.com/search?q=${encodeURIComponent(q + ' 買取')}`]
+  ];
+}
+
+const openPanels = new Set();
+function cardRow(c, i) {
+  const r = el('div', null, 'item card-item');
+  const img = cardImg(c);
+  if (img) {
+    const im = el('img', null, 'thumb');
+    im.src = img; im.alt = ''; im.loading = 'lazy'; im.onerror = () => im.remove();
+    r.append(im);
+  }
+  const body = el('div', null, 'body');
+  const title = el('div', c.name || c.code, c.name ? 'name' : 'code');
+  body.append(title);
+  const meta = el('div', null, 'meta');
+  meta.append(el('span', c.kind, 'tag'), el('span', c.base || c.code, 'code muted'));
+  if (c.variants?.length > 1) {
+    const sel = el('select');
+    c.variants.forEach((v, j) => sel.add(new Option(v.label, j)));
+    sel.value = c.vi;
+    sel.onchange = () => setVersion(c, +sel.value);
+    meta.append(sel);
+    if (c.unsure) {
+      const ok = el('button', '版本待確認 ✓', 'small warn');
+      ok.title = '看過實卡、版本正確就按這裡';
+      ok.onclick = () => { c.unsure = false; save(); };
+      meta.append(ok);
+    }
+  } else if (c.variants?.[c.vi]?.label && c.variants[c.vi].label !== '—') {
+    meta.append(el('span', c.variants[c.vi].label, 'tag'));
+  }
+  body.append(meta);
+
+  // 報價摘要
+  const qs = data.quotes.filter(q => q.code === c.code).sort((a, b) => b.price - a.price);
+  const qline = el('div', null, 'quotes-line');
+  if (qs.length) {
+    qs.forEach(q => {
+      const chip = el('span', `${q.store} ¥${q.price.toLocaleString()}`, 'chip');
+      const x = el('button', '×', 'chip-x');
+      x.setAttribute('aria-label', `刪除 ${q.store} 的報價`);
+      x.onclick = () => { data.quotes.splice(data.quotes.indexOf(q), 1); save(); };
+      chip.append(x);
+      qline.append(chip);
+    });
+  } else qline.append(el('span', '還沒有報價', 'muted small-text'));
+  const toggle = el('button', openPanels.has(c.id) ? '收起' : '查價・填報價', 'small secondary');
+  toggle.onclick = () => { openPanels.has(c.id) ? openPanels.delete(c.id) : openPanels.add(c.id); render(); };
+  qline.append(toggle);
+  body.append(qline);
+
+  if (openPanels.has(c.id)) {
+    const panel = el('div', null, 'panel');
+    const links = el('div', null, 'row');
+    for (const [label, href] of shopLinks(c)) {
+      const a = el('a', `${label} ↗`, 'linkbtn');
+      a.href = href; a.target = '_blank'; a.rel = 'noopener';
+      links.append(a);
+    }
+    panel.append(links);
+    const form = el('div', null, 'row');
+    const store = el('input'); store.placeholder = '店名（例：カードラッシュ秋葉原）';
+    store.setAttribute('list', 'store-list'); store.className = 'grow';
+    store.value = data.lastStore || '';
+    const price = el('input'); price.type = 'number'; price.inputMode = 'numeric'; price.min = '0'; price.placeholder = '買取價 ¥'; price.style.width = '110px';
+    const add = el('button', '記下', 'small');
+    add.onclick = () => {
+      const st = store.value.trim(), pr = Number(price.value);
+      if (!st || !Number.isFinite(pr) || pr < 0 || price.value === '') { price.focus(); return; }
+      data.quotes = data.quotes.filter(q => !(q.code === c.code && q.store === st));
+      data.quotes.push({code: c.code, store: st, price: pr, t: Date.now()});
+      data.lastStore = st;
+      save();
+    };
+    price.onkeydown = e => { if (e.key === 'Enter') add.click(); };
+    form.append(store, price, add);
+    panel.append(form, el('small', '只填你確認過的「店頭」買取價。同一家店再填一次會覆蓋。'));
+    body.append(panel);
+  }
+  r.append(body);
+
+  const q = el('div', null, 'qty col');
+  const plus = el('button', '+', 'secondary small');
+  plus.onclick = () => { c.n++; save(); };
+  const minus = el('button', '−', 'secondary small');
+  minus.onclick = () => { if (--c.n <= 0) { data.cards.splice(i, 1); } save(); };
+  q.append(plus, el('span', `×${c.n}`), minus);
+  r.append(q);
+  return r;
+}
+
+function render() {
+  const total = data.cards.reduce((s, c) => s + c.n, 0);
+  let priced = 0, sum = 0, unsure = 0;
+  for (const c of data.cards) {
+    const b = bestQuote(c);
+    if (b) { priced += c.n; sum += b.price * c.n; }
+    if (c.unsure) unsure += c.n;
+  }
+  $('count').replaceChildren(
+    el('strong', `${total} 張`),
+    el('span', `｜已有報價 ${priced} 張｜各卡最高價合計 ¥${sum.toLocaleString()}`),
+    ...(unsure ? [el('span', `｜${unsure} 張版本待確認`, 'warn-text')] : [])
+  );
+  const d = $('cards');
+  d.replaceChildren();
+  if (!data.cards.length) d.append(el('p', '還沒有卡片。掃描或搜尋後會出現在這裡。', 'muted'));
+  data.cards.forEach((c, i) => d.append(cardRow(c, i)));
+  // 店名自動完成
+  const dl = $('store-list');
+  dl.replaceChildren(...[...new Set(data.quotes.map(q => q.store))].map(s => new Option(s)));
+  $('qstatus').textContent = `已保存 ${data.quotes.length} 筆報價`;
+  if (document.activeElement !== $('quotes')) $('quotes').value = data.quotes.map(q => [q.code, q.store, q.price, q.url || ''].join(',')).join('\n');
+}
+
 function addCard({code, kind, name = '', n = 1}, doSave = true) {
   code = code.trim();
   if (!code) return;
@@ -904,33 +1043,6 @@ function addCard({code, kind, name = '', n = 1}, doSave = true) {
   if (doSave) save();
 }
 
-function render() {
-  $('count').textContent = `已登錄 ${data.cards.reduce((s, c) => s + c.n, 0)} 張`;
-  const d = $('cards');
-  d.replaceChildren();
-  data.cards.forEach((c, i) => {
-    const r = el('div', null, 'item');
-    const body = el('div', null, 'body');
-    body.append(el('div', `${i + 1}. ${c.name || c.code}`, c.name ? 'name' : ''));
-    const meta = el('div');
-    meta.append(el('span', c.kind, 'tag'), el('span', c.code, 'code muted'));
-    const q = encodeURIComponent(`${c.name || ''} ${c.code} 買取`.trim());
-    const a = el('a', ' 查買取價↗');
-    a.href = `https://www.google.com/search?q=${q}`; a.target = '_blank'; a.rel = 'noopener';
-    a.style.fontSize = '13px';
-    meta.append(a);
-    body.append(meta);
-    const qty = el('div', null, 'qty');
-    const minus = el('button', '−1', 'secondary small');
-    minus.onclick = () => { if (--c.n <= 0) data.cards.splice(i, 1); save(); };
-    qty.append(el('span', `×${c.n}`), minus);
-    r.append(body, qty);
-    d.append(r);
-  });
-  $('qstatus').textContent = `已保存 ${data.quotes.length} 筆報價`;
-  renderStaging();
-}
-
 $('add').onclick = () => {
   $('codes').value.split('\n').forEach(c => addCard({code: c, kind: $('kind').value}, false));
   $('codes').value = '';
@@ -938,8 +1050,6 @@ $('add').onclick = () => {
 };
 
 // ───────────────────────── 報價與分析（沿用原本邏輯） ─────────────────────────
-$('quotes').value = data.quotes.map(q => [q.code, q.store, q.price, q.url || ''].join(',')).join('\n');
-
 $('saveq').onclick = () => {
   const rows = $('quotes').value.split('\n').filter(x => x.trim()).map(x => x.split(',').map(v => v.trim()));
   if (rows.some(r => !r[0] || !r[1] || !r[2] || !Number.isFinite(Number(r[2])) || Number(r[2]) < 0)) {
@@ -951,6 +1061,7 @@ $('saveq').onclick = () => {
 };
 
 $('analyze').onclick = () => {
+  $('toast').hidden = true;
   const out = $('result');
   out.replaceChildren();
   const stores = [...new Set(data.quotes.map(q => q.store))];
@@ -965,30 +1076,64 @@ $('analyze').onclick = () => {
     const groups = {}, unknown = [];
     data.cards.forEach((c, i) => {
       const q = data.quotes.filter(q => q.code === c.code && ss.includes(q.store)).sort((a, b) => b.price - a.price)[0];
-      const label = `${i + 1}. ${c.name ? c.name + ' ' : ''}${c.code}`;
+      const label = `${c.name ? c.name + ' ' : ''}${c.code}`;
       if (!q) { unknown.push(`${label} ×${c.n}`); return; }
       gross += q.price * c.n;
       covered += c.n;
-      (groups[q.store] ??= []).push(`${label} ×${c.n}：¥${(q.price * c.n).toLocaleString()}`);
+      (groups[q.store] ??= []).push({label, n: c.n, sub: q.price * c.n});
     });
     const n = Object.keys(groups).length;
     return {gross, covered, groups, unknown, net: gross - Math.max(0, n - 1) * cost, n};
   }
   const rank = (a, b) => b.covered - a.covered || b.net - a.net || a.n - b.n;
-  const one = stores.map(s => calc([s])).sort(rank)[0];
+  const oneAll = stores.map(s => calc([s])).sort(rank);
+  const one = oneAll[0];
   const pairs = [];
   for (let i = 0; i < stores.length; i++)
     for (let j = i + 1; j < stores.length; j++) pairs.push(calc([stores[i], stores[j]]));
+  pairs.sort(rank);
+  const bestPair = pairs[0];
   const two = [one, ...pairs.filter(p => p.covered > one.covered || p.net - one.net >= threshold)].sort(rank)[0];
   const all = calc(stores);
-  for (const [name, p] of [['單店方案', one], ['最多兩店方案', two], ['逐卡最高報價方案', all]]) {
-    const s = el('section');
-    s.append(el('h2', name), el('p', `已知報價合計 ¥${p.gross.toLocaleString()}｜扣除額外交通費 ¥${p.net.toLocaleString()}｜${p.n} 店｜${p.covered} 張有報價`));
-    for (const [store, items] of Object.entries(p.groups)) s.append(el('strong', store), el('pre', items.join('\n')));
-    if (p.unknown.length) s.append(el('small', '未有報價，不納入收益：' + p.unknown.join('、')));
-    out.append(s);
+  const yen = v => `¥${v.toLocaleString()}`;
+
+  // 建議方案
+  const rec = el('section', null, 'rec');
+  const storesOf = p => Object.keys(p.groups);
+  rec.append(el('h2', `建議：${storesOf(two).length === 1 ? `全部拿去「${storesOf(two)[0]}」` : `分兩家賣：${storesOf(two).join('＋')}`}`));
+  rec.append(el('p', `預估拿到 ${yen(two.net)}${two.n > 1 ? `（已扣多跑一家的交通費 ${yen(cost)}）` : ''}｜${two.covered} 張有報價`, 'big'));
+  if (two === one && bestPair && bestPair.covered === one.covered && bestPair.net > one.net) {
+    rec.append(el('p', `多跑一家（${storesOf(bestPair).join('＋')}）只多 ${yen(bestPair.net - one.net)}，低於你設定的 ${yen(threshold)}，所以不建議。`, 'muted'));
   }
-  out.append(el('small', '優先比較有報價的張數，再比較淨收益；逐卡最高報價方案不保證淨收益最高。未報價卡不代表店家拒收。'));
+  // 分揀清單
+  for (const [store, items] of Object.entries(two.groups)) {
+    const box = el('div', null, 'pick-list');
+    const subtotal = items.reduce((t, x) => t + x.sub, 0);
+    box.append(el('strong', `${store}（${items.reduce((t, x) => t + x.n, 0)} 張・${yen(subtotal)}）`));
+    const ul = el('ul');
+    items.sort((x, y) => y.sub - x.sub).forEach(x => ul.append(el('li', `${x.label} ×${x.n}　${yen(x.sub)}`)));
+    box.append(ul);
+    rec.append(box);
+  }
+  if (two.unknown.length) rec.append(el('p', `還沒報價（先不算進去）：${two.unknown.join('、')}`, 'muted small-text'));
+  const unsure = data.cards.filter(c => c.unsure).length;
+  if (unsure) rec.append(el('p', `⚠ 有 ${unsure} 種卡的版本還沒確認，價格可能差很多，出門前請先核對。`, 'warn-text'));
+  out.append(rec);
+
+  // 比較表
+  const tbl = el('table', null, 'cmp');
+  const head = el('tr');
+  ['方案', '店數', '有報價', '合計', '扣交通費後'].forEach(h => head.append(el('th', h)));
+  tbl.append(head);
+  const rows = [['只跑一家', one], ...(bestPair ? [['最多兩家', bestPair]] : []), ...(stores.length > 2 ? [['每張都賣最高價', all]] : [])];
+  for (const [name, p] of rows) {
+    const tr = el('tr');
+    if (p === two) tr.className = 'hl';
+    [name + (p === two ? ' ★' : ''), p.n, `${p.covered} 張`, yen(p.gross), yen(p.net)].forEach(v => tr.append(el('td', v)));
+    tbl.append(tr);
+  }
+  out.append(tbl);
+  out.append(el('small', '先比「有報價的張數」，再比扣掉交通費後的金額。沒報價的卡不代表店家不收。'));
 };
 
 $('export').onclick = () => {
@@ -1002,7 +1147,7 @@ $('export').onclick = () => {
 $('clear').onclick = () => {
   if (confirm('確定清空卡片與報價？')) {
     data = {cards: [], quotes: [], staging: []};
-    $('quotes').value = '';
+    openPanels.clear();
     $('result').replaceChildren();
     save();
   }
