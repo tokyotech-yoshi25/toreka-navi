@@ -81,11 +81,12 @@ const DB = {haikyu: parseHaikyu(), conan: parseConan()};
 // 排球少年卡圖指紋：順序 = 卡表展開後的版本順序
 window.HAIKYU_HASH = (() => {
   const raw = (window.HAIKYU_HASH_RAW || '').replace(/\s/g, '');
+  const full = (window.HAIKYU_HASH_FULL_RAW || '').replace(/\s/g, '');
   const list = [];
   let i = 0;
   for (const c of DB.haikyu.values()) c.variants.forEach((v, vi) => {
-    const h = raw.slice(i * 16, i * 16 + 16);
-    if (h.length === 16) list.push([c.code, vi, h]);
+    const h = raw.slice(i * 16, i * 16 + 16), f = full.slice(i * 16, i * 16 + 16);
+    if (h.length === 16 && f.length === 16) list.push([c.code, vi, h, f]);
     i++;
   });
   return list.length ? list : null;
@@ -213,13 +214,42 @@ function cardCanvas(source, sx, sy, sw, sh) {
   return c;
 }
 
+// 卡片沒對正時：以中心旋轉 rot 度、縮放 z、位移 (dx, dy)（以卡寬高比例計）後重畫成卡片尺寸
+function transformCard(card, z, rot, dx = 0, dy = 0) {
+  const c = document.createElement('canvas');
+  c.width = card.width; c.height = card.height;
+  const g = c.getContext('2d');
+  g.imageSmoothingQuality = 'high';
+  g.translate(c.width / 2, c.height / 2);
+  g.rotate(rot * Math.PI / 180);
+  g.scale(1 / z, 1 / z);
+  g.translate(-c.width / 2 - dx * c.width, -c.height / 2 - dy * c.height);
+  g.drawImage(card, 0, 0);
+  return c;
+}
+
+// 排球少年圖像比對：先找最好的縮放與角度，再微調位置
+function bestImageMatch(card) {
+  let best = null;
+  const tryOne = (z, rot, dx, dy) => {
+    const m = matchHaikyuImage(transformCard(card, z, rot, dx, dy));
+    if (!best || (m.scored[0]?.dist ?? 99) < (best.scored[0]?.dist ?? 99)) { best = m; best.t = [z, rot, dx, dy]; }
+  };
+  for (const z of [1, 0.95, 0.9, 0.85, 0.8]) for (const rot of [0, -3, 3, -6, 6]) tryOne(z, rot, 0, 0);
+  if ((best.scored[0]?.dist ?? 99) > 8) {
+    const [z, rot] = best.t;
+    for (const r of [rot - 1.5, rot, rot + 1.5]) for (const dx of [-0.03, 0, 0.03]) for (const dy of [-0.03, 0, 0.03]) if (r !== rot || dx || dy) tryOne(z, r, dx, dy);
+  }
+  return best;
+}
+
 // 卡片比框小時：取中央 z 倍的範圍放大回卡片尺寸
 function zoomCard(card, z) {
   return cardCanvas(card, card.width * (1 - z) / 2, card.height * (1 - z) / 2, card.width * z, card.height * z);
 }
 
 // 從卡片畫面切出一塊，放大、轉灰階、拉高對比；rotate: 0 / 90 / -90；invert: 反白
-function region(card, fx, fy, fw, fh, {rotate = 0, skew = 0, scale = 3, invert = false, bin = false, adapt = ''} = {}) {
+function region(card, fx, fy, fw, fh, {rotate = 0, skew = 0, scale = 3, invert = false, bin = false, adapt = '', smooth = false} = {}) {
   const sw = card.width * fw, sh = card.height * fh;
   const out = document.createElement('canvas');
   const w = Math.round(sw * scale), h = Math.round(sh * scale);
@@ -237,6 +267,18 @@ function region(card, fx, fy, fw, fh, {rotate = 0, skew = 0, scale = 3, invert =
   }
   const img = g.getImageData(0, 0, out.width, out.height);
   const d = img.data;
+  if (smooth) {
+    // 5×5 平均：放大後的雜訊點會被抹掉，字的筆畫還留著
+    const W = out.width, H = out.height, src = new Uint8ClampedArray(d.length);
+    src.set(d);
+    for (let y = 2; y < H - 2; y++) for (let x = 2; x < W - 2; x++) {
+      for (let ch = 0; ch < 3; ch++) {
+        let t = 0;
+        for (let k = -2; k <= 2; k++) for (let j = -2; j <= 2; j++) t += src[((y + k) * W + x + j) * 4 + ch];
+        d[(y * W + x) * 4 + ch] = t / 25;
+      }
+    }
+  }
   const hist = new Uint32Array(256);
   for (let i = 0; i < d.length; i += 4) {
     const y = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000 | 0;
@@ -333,8 +375,8 @@ const DCT32 = (() => {
   return m;
 })();
 
-function phash(card) {
-  const d = shrink(card, card.width * 0.08, card.height * 0.06, card.width * 0.84, card.height * 0.74, 32);
+function phash(card, fx = 0.08, fy = 0.06, fw = 0.84, fh = 0.74) {
+  const d = shrink(card, card.width * fx, card.height * fy, card.width * fw, card.height * fh, 32);
   const gray = new Float64Array(1024);
   for (let i = 0; i < 1024; i++) gray[i] = d[i * 4] * 0.299 + d[i * 4 + 1] * 0.587 + d[i * 4 + 2] * 0.114;
   const coef = [];
@@ -365,12 +407,15 @@ function hamming(a, b) {
   return n;
 }
 
-// 排球少年：和官方卡圖指紋比對，回傳最像的幾張（含版本）
+// 排球少年：和官方卡圖比對。dist = 插圖區差異 + 整張卡（版型）差異，0～128，越小越像
 function matchHaikyuImage(card) {
   const list = window.HAIKYU_HASH;
   if (!list) return {hash: '', scored: []};
-  const h = phash(card);
-  const scored = list.map(([code, vi, hash]) => ({code, vi, dist: hamming(h, hash)})).sort((a, b) => a.dist - b.dist);
+  const h = phash(card), f = phash(card, 0, 0, 1, 1);
+  const scored = list.map(([code, vi, hash, fhash]) => {
+    const a = hamming(h, hash), b = hamming(f, fhash);
+    return {code, vi, dist: a + b, art: a, full: b};
+  }).sort((x, y) => x.dist - y.dist);
   return {hash: h, scored};
 }
 
@@ -419,6 +464,9 @@ async function readCard(card, {deep = false} = {}) {
   ];
   if (deep) {
     passes.push(
+      ['左下去雜訊', () => region(card, 0, 0.895, 0.45, 0.1, {scale: 4, bin: true, smooth: true}), '6'],
+      ['右下直向去雜訊', () => region(card, 0.945, 0.76, 0.055, 0.24, {rotate: 90, scale: 4, bin: true, smooth: true}), '6'],
+      ['右下直向淺字去雜訊', () => region(card, 0.945, 0.76, 0.055, 0.24, {rotate: 90, scale: 4, adapt: 'light', smooth: true}), '6'],
       ['左下深字', () => region(card, 0, 0.895, 0.45, 0.1, {scale: 4, adapt: 'dark'}), '6'],
       ['下緣淺字', () => region(card, 0, 0.84, 1, 0.16, {scale: 3, adapt: 'light'}), '11'],
       ['下緣灰階', () => region(card, 0, 0.84, 1, 0.16, {scale: 3}), '11'],
@@ -445,7 +493,7 @@ function imageCandidates(scored, maxDist, limit = 3) {
     if (s.dist > maxDist || out.length >= limit) break;
     if (seen.has(s.code)) continue;
     seen.add(s.code);
-    out.push({...DB.haikyu.get(s.code), pick: s.vi, via: `圖像比對（差異 ${s.dist}）`});
+    out.push({...DB.haikyu.get(s.code), pick: s.vi, via: `圖像比對（可能是，請核對）`});
   }
   return out;
 }
@@ -453,9 +501,9 @@ function imageCandidates(scored, maxDist, limit = 3) {
 // 圖像夠確定：最像的距離小，而且和第二像的「不同卡號」拉開差距
 function confidentImage(scored) {
   const best = scored[0];
-  if (!best || best.dist > 11) return null;
+  if (!best || best.dist > 20) return null;
   const other = scored.find(s => s.code !== best.code);
-  if (other && other.dist - best.dist < 5) return null;
+  if (other && other.dist - best.dist < 12) return null;
   return best;
 }
 
@@ -562,16 +610,12 @@ async function recognizeCard(card, {auto = false, deep = false} = {}) {
   if (!auto) setStatus('辨識中…');
   try {
     // 1) 排球少年：先比對整張卡圖（很快）。卡片不一定填滿框，試幾種縮放取最像的
-    let img = null;
-    for (const z of [1, 0.92, 0.85, 0.78, 0.7]) {
-      const m = matchHaikyuImage(z === 1 ? card : zoomCard(card, z));
-      if (!img || (m.scored[0]?.dist ?? 99) < (img.scored[0]?.dist ?? 99)) { img = m; img.zoom = z; }
-    }
+    const img = bestImageMatch(card);
     const sure = confidentImage(img.scored);
     if (sure) {
       $('ocr-details').hidden = false;
-      $('ocr-raw').textContent = `圖像指紋 ${img.hash}：最像 ${sure.code}（差異 ${sure.dist}）`;
-      return [{...DB.haikyu.get(sure.code), pick: sure.vi, via: `圖像比對（差異 ${sure.dist}）`}];
+      $('ocr-raw').textContent = `圖像比對：最像 ${sure.code}（差異 ${sure.dist}/128）`;
+      return [{...DB.haikyu.get(sure.code), pick: sure.vi, via: "圖像比對・很像"}];
     }
     // 2) 讀卡號（照片裡卡片較小時，也試縮放後的版本）
     let {codes, raw} = await readCard(card, {deep});
@@ -583,19 +627,20 @@ async function recognizeCard(card, {auto = false, deep = false} = {}) {
       }
     }
     $('ocr-details').hidden = false;
-    $('ocr-raw').textContent = (raw.trim() || '（沒有讀到文字）') + `\n圖像指紋 ${img.hash}：最像 ${img.scored.slice(0, 3).map(s => s.code + '(' + s.dist + ')').join(' ')}`;
+    $('ocr-raw').textContent = (raw.trim() || '（沒有讀到文字）') + `\n圖像比對：最像 ${img.scored.slice(0, 3).map(s => s.code + '(' + s.dist + ')').join(' ')}`;
     if (!codes.length) {
       // 3) 讀不到卡號時，退回圖像比對的前幾名（手動模式才顯示）
-      const guess = auto ? [] : imageCandidates(img.scored, 16);
+      const guess = auto ? [] : imageCandidates(img.scored, 24, 3);
       if (guess.length) return guess;
-      if (!auto) setStatus('沒讀到卡號。請讓卡片下緣更清楚（拉遠一點再放大、避免反光），或用下面的搜尋。');
+      if (!auto) setStatus('沒認出來。常見原因：光線太暗（開「補光」或靠近窗邊）、卡片下緣模糊或反光。也可以用下面的搜尋。');
       return null;
     }
-    const cands = await codesToCandidates(codes);
+    let cands = await codesToCandidates(codes);
+    if (!cands.length && !auto) cands = imageCandidates(img.scored, 24, 3);
     // 讀到排球少年卡號時，用圖像比對猜版本（例如アートイラスト版）
     for (const c of cands) if (c.kind === 'haikyu') {
       const m = img.scored.find(s => s.code === c.code);
-      if (m && m.dist <= 16) c.pick = m.vi;
+      if (m && m.dist <= 26) c.pick = m.vi;
     }
     if (!cands.length) {
       setStatus(`讀到 ${codes.map(c => c.code).join('、')}，但資料庫查不到。可以用搜尋手動找。`);
@@ -807,7 +852,7 @@ async function fromFile(file) {
       } finally { busy = false; }
     }
     if (cands?.length) handleResult(cands);
-    else setStatus('沒讀到卡號。拍照時讓卡片填滿畫面、下緣清楚，或用下面的搜尋。');
+    else setStatus('沒認出來。拍照時讓卡片填滿畫面、光線充足、下緣的卡號清楚；或用下面的搜尋。');
   } catch (e) {
     setStatus(`無法讀取相片：${e.message || e}`);
   } finally {
@@ -1157,4 +1202,4 @@ render();
 getPokemonSets().catch(() => {});
 
 // 給測試頁使用
-window.TorekaTest = {recognizeCard, findCodes, region, ocr, phash, hamming, matchHaikyuImage, readCard, cardCanvas, codesToCandidates, DB, getPokemonSets, lookupPokemon};
+window.TorekaTest = {phash, bestImageMatch, transformCard, recognizeCard, findCodes, region, ocr, phash, hamming, matchHaikyuImage, readCard, cardCanvas, codesToCandidates, DB, getPokemonSets, lookupPokemon};
